@@ -189,6 +189,7 @@ describe('插件安装排队', () => {
       ['a', { a: 'running', b: 'queued' }],
       ['b', { a: 'succeeded', b: 'running' }],
     ])
+    expect(installation.queuedManual.value).toEqual([])
     expect(onInstalled).toHaveBeenCalledTimes(2)
     expect(lock.busy.value).toBe(false)
   })
@@ -305,6 +306,7 @@ describe('插件安装排队', () => {
       detail: '正在下载 foo（1 MB）…',
     })
     expect(installation.taskOf('b')?.phase).toBe('queued')
+    expect(installation.queuedManual.value).toEqual([{ uid: 'b', name: 'b' }])
     expect(lock.busy.value).toBe(true)
     expect(installation.installBlocked.value).toBe(false)
 
@@ -315,6 +317,54 @@ describe('插件安装排队', () => {
     expect(installation.taskOf('a')?.phase).toBe('succeeded')
     expect(installation.taskOf('b')?.phase).toBe('succeeded')
     expect(lock.busy.value).toBe(false)
+  })
+
+  it('预检阶段取消会中止当前预检，已取消项不被报错覆盖且后续排队项继续执行', async () => {
+    const firstPlugin = row('a')
+    firstPlugin.info = { plugin_name: 'a', package_name: 'demo-a', version: '1.0' }
+    const secondPlugin = row('b')
+    secondPlugin.info = { plugin_name: 'b', package_name: 'demo-b', version: '1.0' }
+    let rejectPending: ((reason?: unknown) => void) | null = null
+    const open = vi
+      .fn()
+      .mockImplementationOnce(() => new Promise((_, reject) => (rejectPending = reject)))
+      .mockResolvedValueOnce({
+        operationId: 'preview-b',
+        choices: [],
+        availability: 'runtime_unsupported',
+      })
+    const previewCancel = vi.fn(async () => {
+      rejectPending?.(new Error('预检已中止'))
+      rejectPending = null
+    })
+    vi.stubGlobal('window', {
+      electronAPI: { pluginPreviewOpen: open, pluginPreviewCancel: previewCancel },
+    })
+    try {
+      const lock = createPluginOperationLock()
+      const installation = usePluginInstallation(lock)
+      boundary.runCommand.mockResolvedValue({})
+
+      const first = installation.install(firstPlugin)
+      const second = installation.install(secondPlugin)
+      await vi.waitFor(() => expect(open).toHaveBeenCalledTimes(1))
+      expect(installation.taskOf('b')?.phase).toBe('queued')
+
+      expect(await installation.cancel('a')).toBe(true)
+      expect(previewCancel).toHaveBeenCalled()
+      expect(boundary.cancelInstall).not.toHaveBeenCalled()
+      expect(await first).toBe(false)
+      expect(await second).toBe(true)
+
+      expect(installation.taskOf('a')?.phase).toBe('cancelled')
+      expect(installation.taskOf('b')?.phase).toBe('succeeded')
+      expect(boundary.runCommand.mock.calls.map(call => call[1])).toEqual(['b'])
+      expect(boundary.info).toHaveBeenCalledTimes(1)
+      expect(boundary.error).not.toHaveBeenCalled()
+      expect(lock.busy.value).toBe(false)
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('取消运行中的安装会通知后端并把任务标为取消中，最终落到已取消', async () => {
@@ -364,6 +414,28 @@ describe('插件安装排队', () => {
     expect(await pending).toBe(false)
     expect(observedCancel).toBe(true)
     expect(installation.taskOf('a')?.phase).toBe('cancelled')
+  })
+
+  it('手动排队项在离页时被取消且不额外提交安装', async () => {
+    const lock = createPluginOperationLock()
+    let finishFirst: (value: object) => void = () => {}
+    const firstRun = new Promise<object>(resolve => (finishFirst = resolve))
+    const scope = effectScope()
+    const installation = scope.run(() => usePluginInstallation(lock))!
+    boundary.runCommand.mockImplementationOnce(() => firstRun)
+
+    const first = installation.install(row('a'))
+    const second = installation.install(row('b'))
+    expect(installation.queuedManual.value.map(item => item.uid)).toEqual(['b'])
+
+    scope.stop()
+    expect(await second).toBe(false)
+    expect(boundary.runCommand).toHaveBeenCalledTimes(1)
+
+    finishFirst({})
+    expect(await first).toBe(true)
+    expect(boundary.runCommand.mock.calls.map(call => call[1])).toEqual(['a'])
+    expect(lock.busy.value).toBe(false)
   })
 
   it('取消排队中的插件会直接移出队列且不调用后端', async () => {

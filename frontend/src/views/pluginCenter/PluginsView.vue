@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
 import { ReloadOutlined, SearchOutlined } from '@ant-design/icons-vue'
 import { AppPage, PageHeader, PageSurface } from '@/components/ui'
@@ -66,7 +66,30 @@ const {
   closeConflict,
   retryConflict,
   previewUninstalls,
+  queuedManual,
 } = center.installation
+
+// 手动点选仍在排队的插件会随本地队列一起被取消：离开前明确列出并让用户决定。
+const leaveQueueOpen = ref(false)
+let resolveLeaveQueue: ((allow: boolean) => void) | null = null
+const confirmLeaveQueue = () => {
+  if (!queuedManual.value.length) return true
+  resolveLeaveQueue?.(false)
+  leaveQueueOpen.value = true
+  return new Promise<boolean>(resolve => {
+    resolveLeaveQueue = resolve
+  })
+}
+const finishLeaveQueue = (allow: boolean) => {
+  leaveQueueOpen.value = false
+  resolveLeaveQueue?.(allow)
+  resolveLeaveQueue = null
+}
+onBeforeRouteLeave(to => {
+  // 插件中心三个页签共用当前实例，切换页签不会卸载队列；只有真正离开插件中心才提示。
+  if (typeof to.name === 'string' && Object.values(ROUTE_BY_TAB).includes(to.name)) return true
+  return confirmLeaveQueue()
+})
 
 const tab = computed<PluginCenterTab>(() =>
   route.name === 'PluginMarket'
@@ -359,6 +382,21 @@ watch(
         </div>
       </template>
     </AppModal>
+    <AppModal
+      v-model:open="leaveQueueOpen"
+      size="sm"
+      :title="t('core.plugins.leaveQueueTitle')"
+      :ok-text="t('core.plugins.leaveQueueConfirm')"
+      :cancel-text="t('core.plugins.leaveQueueStay')"
+      :mask-closable="false"
+      @ok="finishLeaveQueue(true)"
+      @cancel="finishLeaveQueue(false)"
+    >
+      <p class="leave-queue-description">{{ t('core.plugins.leaveQueueDescription') }}</p>
+      <ul class="leave-queue-list">
+        <li v-for="item in queuedManual" :key="item.uid">{{ item.name }}</li>
+      </ul>
+    </AppModal>
   </AppPage>
 </template>
 
@@ -368,6 +406,22 @@ watch(
   justify-content: flex-end;
   gap: 8px;
   margin-top: 16px;
+}
+
+.leave-queue-description {
+  margin: 0;
+  color: var(--ant-color-text-secondary);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.leave-queue-list {
+  display: flex;
+  margin: 10px 0 0;
+  padding-left: 18px;
+  flex-direction: column;
+  gap: 4px;
+  line-height: 20px;
 }
 
 /* 直角全宽布局：去掉页面外壳圆角，始终预留滚动条槽位，切换列表时宽度不跳动。 */

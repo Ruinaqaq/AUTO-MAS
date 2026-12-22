@@ -104,6 +104,17 @@ export function usePluginInstallation(
   /** 本地已进入运行态但可能仍在预检，尚未提交后端安装触发器。 */
   const submitted = new Set<string>()
   const cancelRequested = new Set<string>()
+  /** 正在使用全局唯一预检服务的本地任务 uid；取消时据此只中止这一条预检。 */
+  let previewUid: string | null = null
+  /** 手动点选仍在排队的插件；离页前据此提示哪些项会被取消（批量「全部更新」仍按原约定处理）。 */
+  const queuedManual = computed(() =>
+    Object.values(tasks.value)
+      .filter(task => task.phase === 'queued' && !task.batch)
+      .map(task => ({
+        uid: task.uid,
+        name: metaByUid.get(task.uid)?.name ?? task.pluginId ?? task.uid,
+      }))
+  )
   // 所属页面释放后 usePluginApi 不再跟踪命令：此后提交的安装会在后台开始却没人收尾。
   let disposed = false
   if (getCurrentScope())
@@ -236,6 +247,7 @@ export function usePluginInstallation(
       const desktop = typeof window === 'undefined' ? undefined : window.electronAPI
       if (plugin_name && package_name && version && desktop?.pluginPreviewOpen) {
         previewBusy.value = true
+        previewUid = row.uid
         try {
           preview = await desktop.pluginPreviewOpen({
             pluginName: plugin_name,
@@ -244,9 +256,13 @@ export function usePluginInstallation(
           })
         } finally {
           previewBusy.value = false
+          if (previewUid === row.uid) previewUid = null
         }
         if (disposed) return false
-        if (cancelRequested.has(row.uid)) return false
+        if (cancelRequested.has(row.uid)) {
+          cancelRequested.delete(row.uid)
+          return false
+        }
         if ('report' in preview && preview.report) {
           conflictFailure.value = { uid: row.uid, report: preview.report, preview }
           update({ ...snapshot(), phase: 'failed', detail: null, cancelling: false })
@@ -254,7 +270,10 @@ export function usePluginInstallation(
         }
         await desktop.pluginPreviewCancel?.()
         if (disposed) return false
-        if (cancelRequested.has(row.uid)) return false
+        if (cancelRequested.has(row.uid)) {
+          cancelRequested.delete(row.uid)
+          return false
+        }
       }
       submitted.add(row.uid)
       try {
@@ -285,10 +304,13 @@ export function usePluginInstallation(
         message.success(t(task.upgrade ? 'core.plugins.upgraded' : 'core.plugins.installed'))
       return true
     } catch (error) {
+      const cancelled = cancelRequested.has(row.uid) || isCancelledOutcome(error)
+      const alreadyCancelled = snapshot().phase === 'cancelled'
       cancelRequested.delete(row.uid)
-      if (isCancelledOutcome(error)) {
+      if (cancelled) {
+        // 预检阶段已经就地标记取消：中止预检带来的报错不能再覆盖为失败或重复提示。
         update({ ...snapshot(), phase: 'cancelled', detail: null, cancelling: false })
-        if (!disposed) message.info(installCancelledMessage())
+        if (!disposed && !alreadyCancelled) message.info(installCancelledMessage())
         return false
       }
       update({ ...snapshot(), phase: 'failed', detail: null, cancelling: false })
@@ -323,10 +345,15 @@ export function usePluginInstallation(
     if (current.phase !== 'running' || current.cancelling) return false
     if (!localTask || !submitted.has(uid)) {
       if (localTask) {
-        // 预检阶段尚未提交后端安装触发器，直接标记取消，预览返回后不再提交。
+        // 预检阶段尚未提交后端安装触发器：立即标记取消并复用既有预检中止入口停止当前预检，
+        // 让这一项尽快退出，队列继续后面的条目；预检随后报错也不会覆盖取消状态。
         cancelRequested.add(uid)
         update({ ...current, phase: 'cancelled', detail: null, cancelling: false })
         message.info(installCancelledMessage())
+        if (previewUid === uid) {
+          const desktop = typeof window === 'undefined' ? undefined : window.electronAPI
+          void desktop?.pluginPreviewCancel?.().catch(() => {})
+        }
         return true
       }
       // 后端仍在执行、本页只是接回显示的任务：直接写入 False 取消。
@@ -517,6 +544,7 @@ export function usePluginInstallation(
     canRetryPreview,
     closeConflict,
     previewUninstalls,
+    queuedManual,
     async retryConflict() {
       const failure = conflictFailure.value
       if (!failure?.report.retryable) return
